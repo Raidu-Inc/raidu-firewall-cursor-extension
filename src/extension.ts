@@ -16,7 +16,7 @@ import * as fs from 'node:fs';
 import * as vscode from 'vscode';
 import * as authService from './auth/auth.service';
 import { LOG_DIR } from './config/constants';
-import { initSecretStorage } from './config/settings';
+import { initSecretStorage, migrateTokenStorage, writeTowerFile } from './config/settings';
 import { cleanup } from './services/cleanup';
 import { installHooks, removeHooks } from './services/hooks-installer';
 import { getStats } from './services/log-reader';
@@ -28,8 +28,9 @@ let logWatcher: LogWatcher | undefined;
 let refreshInterval: ReturnType<typeof setInterval> | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
-  // --- 0. Init secret storage ---
+  // --- 0. Init secret storage, and move the token off the shared ~/.raidu/token ---
   initSecretStorage(context.secrets);
+  const migrated = migrateTokenStorage().catch(() => {});
 
   // --- 1. Ensure log directory exists ---
   try {
@@ -40,6 +41,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // --- 2. Register URI handler for OAuth callback ---
   authService.registerUriHandler(context);
+  authService.watchTokenFile(context);
 
   // --- 3. Create status bar ---
   const statusBar = createStatusBar(context);
@@ -52,6 +54,9 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand('raidu.login', async () => {
       await authService.login();
+    }),
+    vscode.commands.registerCommand('raidu.pasteCallback', async () => {
+      await authService.promptForCallbackUrl();
     }),
   );
 
@@ -138,10 +143,27 @@ export function activate(context: vscode.ExtensionContext): void {
   logWatcher.start();
 
   // --- 8. Restore session if previously connected ---
-  authService.restoreSession().then(() => {
-    sidebarProvider.refresh();
-    refreshStatusBar(statusBar);
-  });
+  migrated
+    .then(() => authService.restoreSession())
+    .then(() => {
+      sidebarProvider.refresh();
+      refreshStatusBar(statusBar);
+    });
+
+  // The hooks read the Tower from a file; keep it in step with the setting.
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('raidu.apiBase')) writeTowerFile();
+    }),
+  );
+
+  // Coming back to the editor re-checks the pairing with Tower, so one revoked
+  // elsewhere stops reading "Connected" here (throttled in verifySessionSoon).
+  context.subscriptions.push(
+    vscode.window.onDidChangeWindowState((state) => {
+      if (state.focused) void authService.verifySessionSoon();
+    }),
+  );
 
   // --- 9. Periodic status bar refresh (every 3 seconds) ---
   refreshInterval = setInterval(() => {
