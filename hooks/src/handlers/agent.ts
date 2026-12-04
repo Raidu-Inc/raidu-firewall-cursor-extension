@@ -4,6 +4,7 @@
 
 import { audit, incStat } from '../lib/audit';
 import { allow, deny, ids } from '../lib/helpers';
+import { flush, record } from '../lib/observations';
 import { getPolicy, globToRegex } from '../lib/policy';
 import { entitySummary, scanTextLocal } from '../lib/redaction';
 import type { HookEvent, HookResponse } from '../lib/types';
@@ -32,6 +33,9 @@ export function handleSubagentStart(event: HookEvent): HookResponse {
     task: task.slice(0, 200),
     ...ids(event),
   });
+  const agentType = (event.subagent_type ?? 'unknown').slice(0, 128);
+  record('subagent', null, agentType);
+  flush();
   return allow();
 }
 
